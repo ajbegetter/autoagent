@@ -1,6 +1,6 @@
 # Lead Agent
 
-No API keys, no paid services, nothing to install except Python.
+No API keys and no paid services. You only install Python; the first start adds one free package (pyarrow).
 
 ## Start
 1. Install Python 3 from https://www.python.org/downloads/. On Windows, tick "Add Python to PATH".
@@ -19,7 +19,7 @@ No API keys, no paid services, nothing to install except Python.
 - Many US business numbers are landlines and are not on WhatsApp. Mark them "Not on WhatsApp" and call instead.
 - WhatsApp bans numbers for bulk or automated messages, and people can report unwanted ones. Keep volume low,
   write to each business personally, and calling first to ask permission is safer. US marketing rules also apply.
-- "No website found in map data" does not prove there is no website. Check the Google Maps profile first.
+- "No website found in business data" does not prove there is no website. Check the Google Maps profile first.
 - Leads are stored in `leads.db` in this folder, on your computer only.
-- Business data (c) OpenStreetMap contributors, ODbL: https://www.openstreetmap.org/copyright
-  It uses free community servers, so keep to a few areas a day.
+- Business data: Overture Maps Foundation, https://overturemaps.org (terms: https://docs.overturemaps.org/attribution/).
+  City search: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright
