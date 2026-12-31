@@ -1,0 +1,5 @@
+# Business contacts and your settings stay on your computer
+*.db
+*.db-journal
+leads*.csv
+__pycache__/
