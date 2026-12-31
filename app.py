@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lead Agent: finds local businesses area by area, reads their websites and
-prepares a message and flyer. Run: python app.py"""
-import csv, io, ipaddress, json, os, re, socket, sqlite3, ssl, subprocess, sys, threading, time
+prepares a message and flyer. Needs Python 3.8+ only. Run: python app.py"""
+import csv, io, ipaddress, json, os, re, socket, sqlite3, sys, threading, time
 import urllib.error, urllib.parse, urllib.request, urllib.robotparser, webbrowser
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,23 +11,22 @@ DB = os.environ.get("LEAD_DB", os.path.join(HERE, "leads.db"))
 PORT = int(os.environ.get("LEAD_PORT", "8765"))
 UA = "LeadAgent/1.0 (personal desktop tool; low volume)"
 GEOCODER = os.environ.get("LEAD_GEOCODER", "https://nominatim.openstreetmap.org/search")
-STAC = os.environ.get("LEAD_STAC", "https://stac.overturemaps.org")      # Overture Maps open business data
-LOCAL_PLACES = os.environ.get("LEAD_PLACES")       # test data file instead of the online data
+OVERPASS = os.environ.get("LEAD_OVERPASS",
+    "https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter").split(",")
 ALLOW_LOCAL = os.environ.get("LEAD_TEST") == "1"   # used only by the offline test
 PAUSE = 0 if ALLOW_LOCAL else 15                   # seconds between areas
 
-# words looked for in each business's category names
 CATEGORIES = {
-    "Restaurants and cafes": r"restaurant|cafe|coffee_shop|eatery|diner",
-    "Dentists": r"dentist|dental|orthodont",
-    "Salons and beauty": r"salon|barber|spa\b|\bspas\b|beauty_s",
-    "Gyms": r"\bgym|fitness",
-    "Auto repair": r"auto\w*_(repair|body|service)|car_repair|tire_|mechanic",
-    "Home services": r"plumb|electrician|hvac|roof|painter|house_painting|carpenter|landscap|handyman|garage_door|home_cleaning",
-    "Lawyers and accountants": r"lawyer|attorney|law_firm|accountant|tax_|bookkeep",
-    "Real estate": r"real_estate",
-    "Hotels": r"hotel|motel|\binn\b|bed_and_breakfast",
-    "Pet services": r"\bpet_|veterinar|animal_hospital",
+    "Restaurants and cafes": ['"amenity"~"^(restaurant|cafe)$"'],
+    "Dentists": ['"amenity"="dentist"', '"healthcare"="dentist"'],
+    "Salons and beauty": ['"shop"~"^(hairdresser|beauty)$"'],
+    "Gyms": ['"leisure"="fitness_centre"'],
+    "Auto repair": ['"shop"="car_repair"'],
+    "Home services": ['"craft"~"^(plumber|electrician|hvac|roofer|painter|carpenter|gardener)$"'],
+    "Lawyers and accountants": ['"office"~"^(lawyer|accountant|tax_advisor)$"'],
+    "Real estate": ['"office"="estate_agent"'],
+    "Hotels": ['"tourism"~"^(hotel|motel|guest_house)$"'],
+    "Pet services": ['"shop"~"^(pet|pet_grooming)$"', '"amenity"="veterinary"'],
 }
 DEFAULTS = {
     "my_name": "", "my_company": "", "my_phone": "", "my_site": "",
@@ -76,31 +75,10 @@ def settings():
     return {**DEFAULTS, **(kv("settings") or {})}
 
 # ---------- finding businesses ----------
-def spare_certs():
-    """Python on Windows can hold outdated certificates. pip carries a current list."""
-    try: import certifi
-    except ImportError:
-        try: from pip._vendor import certifi
-        except ImportError: return None
-    return ssl.create_default_context(cafile=certifi.where())
-
-def cert_error(ex):
-    return isinstance(ex, ssl.SSLCertVerificationError) or isinstance(getattr(ex, "reason", None), ssl.SSLCertVerificationError)
-
-def open_url(url, timeout, handlers=()):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try: return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
-    except urllib.error.HTTPError: raise
-    except Exception as ex:
-        ctx = spare_certs() if cert_error(ex) else None
-        if not ctx: raise
-        return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), *handlers).open(req, timeout=timeout)
-
-def fetch(url):
-    try:
-        with open_url(url, 60) as r: return r.read(60_000_000)
-    except Exception as ex:
-        raise RuntimeError("%s did not answer (%s)" % (urllib.parse.urlparse(url).hostname, ex))
+def fetch_json(url, data=None):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return json.loads(r.read(30_000_000))
 
 def us_phone(raw):
     d = re.sub(r"\D", "", re.split(r"[;,/]|\bx|\bext", str(raw or ""), flags=re.I)[0])
@@ -115,69 +93,48 @@ def clean_url(u):
         u = "http://" + u
     return u if urllib.parse.urlparse(u).hostname else ""
 
-files_cache = {}
-
-def place_files(w, s, e, n):
-    """Which files of the newest Overture release cover this area."""
-    import pyarrow.parquet as pq
-    if "index" not in files_cache:
-        release = json.loads(fetch(STAC + "/catalog.json"))["latest"]
-        files_cache["index"] = [r for r in pq.read_table(io.BytesIO(fetch("%s/%s/collections.parquet" % (STAC, release))),
-            columns=["collection", "type", "bbox", "assets"]).to_pylist() if r["collection"] == "place" and r["type"] == "Feature"]
-    out = [r["assets"]["aws"]["alternate"]["s3"]["href"].replace("s3://", "", 1) for r in files_cache["index"]
-           if r["bbox"]["xmin"] < e and r["bbox"]["xmax"] > w and r["bbox"]["ymin"] < n and r["bbox"]["ymax"] > s]
-    if not files_cache["index"]: files_cache.clear(); raise RuntimeError("the business data list was empty")
-    return out
-
-def load_places(w, s, e, n):
-    import pyarrow.dataset as ds
-    if LOCAL_PLACES: data = ds.dataset(LOCAL_PLACES)
-    else:
-        from pyarrow import fs
-        files = place_files(w, s, e, n)
-        if not files: return []
-        data = ds.dataset(files, filesystem=fs.S3FileSystem(anonymous=True, region="us-west-2", connect_timeout=20, request_timeout=90))
-    f = ds.field
-    want = ["names", "taxonomy", "basic_category", "phones", "websites", "addresses", "brand", "confidence", "operating_status"]
-    return data.to_table(columns=[c for c in want if c in data.schema.names],
-        filter=(f("bbox", "xmin") > w) & (f("bbox", "xmin") < e) & (f("bbox", "ymin") > s) & (f("bbox", "ymin") < n)
-               & (f("confidence") >= 0.6) & f("phones").is_valid()).to_pylist()
-
 def find_businesses(area, cats, limit):
-    g = json.loads(fetch(GEOCODER + "?" + urllib.parse.urlencode(
-        {"q": area, "format": "json", "limit": 1, "countrycodes": "us"})))
+    g = fetch_json(GEOCODER + "?" + urllib.parse.urlencode(
+        {"q": area, "format": "json", "limit": 1, "countrycodes": "us"}))
     if not g: raise ValueError("could not find that place in the US")
+    if not ALLOW_LOCAL: time.sleep(1.5)
     s, n, w, e = map(float, g[0]["boundingbox"])
     if n - s > 1.5 or e - w > 1.5:
         raise ValueError("area is too large; use a city or neighborhood")
+    parts = "".join('nwr[%s]["name"][!"brand"][~"^(contact:)?phone$"~"."](%s,%s,%s,%s);' % (f, s, w, n, e)
+                    for c in cats for f in CATEGORIES[c])
+    body = urllib.parse.urlencode({"data": "[out:json][timeout:60];(%s);out center tags 600;" % parts}).encode()
+    err = None
+    for url in OVERPASS:
+        try:
+            res = fetch_json(url, body)
+            if not res.get("elements") and res.get("remark"):
+                raise ValueError(res["remark"][:120])
+            break
+        except Exception as ex:
+            err = ex
+    else:
+        raise RuntimeError("map service is busy (%s)" % err)
     known = {r["phone"] for r in q("SELECT phone FROM leads")}
-    seen, names, rows = set(), {}, []
-    for t in load_places(w, s, e, n):
-        name = ((t.get("names") or {}).get("primary") or "").strip()
-        tax, brand = t.get("taxonomy") or {}, t.get("brand") or {}
-        ad = (t.get("addresses") or [{}])[0] or {}
-        if not name or (ad.get("country") or "US") != "US": continue
-        if t.get("operating_status") not in (None, "open"): continue
-        if brand.get("wikidata") or (brand.get("names") or {}).get("primary"): continue      # chains
-        names[name.lower()] = names.get(name.lower(), 0) + 1
-        main = "%s %s" % (tax.get("primary") or "", t.get("basic_category") or "")
-        cat = next((c for c in cats if re.search(CATEGORIES[c], main)), None) or \
-              next((c for c in cats if re.search(CATEGORIES[c], " ".join(tax.get("hierarchy") or []))), None)
-        phone = next(filter(None, map(us_phone, t.get("phones") or [])), None)
-        if not cat or not phone or phone in known or phone in seen: continue
+    buckets, seen = {c: [] for c in cats}, set()
+    for el in res.get("elements", []):
+        t = el.get("tags", {})
+        phone = us_phone(t.get("phone") or t.get("contact:phone"))
+        if not phone or phone in known or phone in seen: continue
+        cat = next((c for c in cats if any(tag_match(f, t) for f in CATEGORIES[c])), cats[0])
         seen.add(phone)
-        rows.append((-(t.get("confidence") or 0), name, {"name": name, "category": cat, "area": area,
-            "address": ad.get("freeform") or "", "phone": phone, "website": clean_url((t.get("websites") or [""])[0])}))
-    rows.sort(key=lambda r: r[:2])
-    # take turns between types, and between businesses with and without a website
-    groups = {(c, site): [] for site in (False, True) for c in cats}
-    for _, name, b in rows:
-        if names[name.lower()] <= 3: groups[(b["category"], bool(b["website"]))].append(b)
-    out = []
-    while len(out) < limit and any(groups.values()):
-        for grp in groups.values():
-            if grp and len(out) < limit: out.append(grp.pop(0))
+        addr = " ".join(filter(None, [t.get("addr:housenumber"), t.get("addr:street")]))
+        buckets[cat].append({"name": t["name"], "category": cat, "area": area, "address": addr, "phone": phone,
+            "website": clean_url(t.get("website") or t.get("contact:website"))})
+    out = []                                   # take turns so one category can't fill the area
+    while len(out) < limit and any(buckets.values()):
+        for c in cats:
+            if buckets[c] and len(out) < limit: out.append(buckets[c].pop(0))
     return out
+
+def tag_match(f, tags):
+    k, op, v = re.match(r'"([^"]+)"(=|~)"([^"]+)"', f).groups()
+    return tags.get(k) == v if op == "=" else bool(re.search(v, tags.get(k, "")))
 
 # ---------- reading websites ----------
 def check_public(url):
@@ -192,6 +149,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         check_public(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(SafeRedirect)
 
 class Page(HTMLParser):
     def __init__(self):
@@ -213,7 +171,7 @@ class Page(HTMLParser):
 
 # key: (label, points, sentence for message, flyer headline, what we would offer)
 ISSUES = {
- "no_site":  ("No website found in business data", 50, "I couldn't find a website listed for you online.", "Get found online with your own website", "a simple, modern website"),
+ "no_site":  ("No website found in map data", 50, "I couldn't find a website listed for you online.", "Get found online with your own website", "a simple, modern website"),
  "down":     ("Website did not open", 45, "I tried to open your website and it didn't load for me.", "A website that is always open", "a fast, reliable website"),
  "mobile":   ("Not set up for phones", 30, "I looked at your website and it doesn't seem to be set up for phones.", "Look great on every phone", "a mobile-friendly website"),
  "https":    ("No secure (https) connection", 20, "I noticed your website opens without a secure connection.", "A website customers can trust", "a secure, up-to-date website"),
@@ -231,20 +189,18 @@ def audit(url):
         root = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(url))
         try:
             rp = urllib.robotparser.RobotFileParser()
-            with open_url(root + "/robots.txt", 8, [SafeRedirect]) as r:
+            with opener.open(urllib.request.Request(root + "/robots.txt", headers={"User-Agent": UA}), timeout=8) as r:
                 rp.parse(r.read(100_000).decode("utf-8", "replace").splitlines())
             if not rp.can_fetch(UA, url):
                 return {"issues": [], "title": "", "read": False, "note": "The site asks automated tools not to read it. Check it by hand."}
         except Exception: pass
-        with open_url(url, 12, [SafeRedirect]) as r:
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=12) as r:
             final, raw = r.geturl(), r.read(800_000).decode("utf-8", "replace")
     except urllib.error.HTTPError as ex:
         if ex.code in (404, 410, 500, 502, 503):
             return {"issues": ["down"], "title": "", "read": False, "note": "Error %d. Open it yourself before you mention this." % ex.code}
         return {"issues": [], "title": "", "read": False, "note": "The site blocked the reader (%d). Check it by hand." % ex.code}
     except Exception as ex:
-        if cert_error(ex):
-            return {"issues": [], "title": "", "read": False, "note": "The site's security certificate could not be checked. Open it yourself to see if there is a warning."}
         return {"issues": ["down"], "title": "", "read": False, "note": "Did not open. Open it yourself before you mention this."}
     p = Page()
     try: p.feed(raw)
@@ -290,7 +246,7 @@ def agent():
             done = kv("done", {})
             todo = [a.strip() for a in s["areas"].splitlines() if a.strip() and a.strip() not in done]
             if not todo: state["text"] = "All areas are finished. Add more in Setup."; return
-            area = todo[0]; state.update(area=area, text="Searching %s. This can take a few minutes." % area)
+            area = todo[0]; state.update(area=area, text="Searching " + area)
             cats = [c for c in s["categories"] if c in CATEGORIES]
             if not cats: state["text"] = "Choose at least one business type in Setup."; return
             try:
@@ -407,15 +363,7 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex: out = {"error": str(ex)}
         self.reply(json.dumps(out).encode())
 
-def need_pyarrow():
-    try: import pyarrow.dataset; return
-    except ImportError: pass
-    print("First start: installing the free data reader (pyarrow). This happens once.")
-    if subprocess.call([sys.executable, "-m", "pip", "install", "pyarrow"]):
-        sys.exit("Could not install pyarrow. Check your internet, then start again.")
-
 if __name__ == "__main__":
-    need_pyarrow()
     url = "http://127.0.0.1:%d" % PORT
     try: srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     except OSError:
