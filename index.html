@@ -21,7 +21,7 @@ a{color:var(--go)}label{display:block;font-weight:600;margin:14px 0 4px}.setup{m
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;border-radius:8px;padding:11px 18px;max-width:90vw}
 @media(max-width:980px){.lead{grid-template-columns:1fr}canvas{max-width:360px}}@media(max-width:700px){main{display:block;height:auto}#list{max-height:45vh}.two{grid-template-columns:1fr}#right{padding:16px}}
 </style></head><body>
-<header><h1>Lead Agent</h1><span id="status" role="status"></span><span id="count" class="meta"></span>
+<header><h1>Lead Agent <small id="ver" class="meta"></small></h1><span id="status" role="status"></span><span id="count" class="meta"></span>
 <button id="run" class="main">Start agent</button><button id="setupBtn">Setup</button></header>
 <main><section id="left"><div class="tools"><input id="search" placeholder="Search leads" aria-label="Search leads">
 <select id="filter" aria-label="Show leads"><option value="new">New</option><option value="due">Follow-up due</option><option value="messaged">Messaged</option><option value="replied">Replied</option><option value="customer">Customers</option><option value="no_whatsapp">Not on WhatsApp</option><option value="do_not_contact">Do not contact</option><option value="all">All leads</option></select></div>
@@ -33,7 +33,7 @@ function el(t,p={},...k){const e=document.createElement(t);for(const[a,v]of Obje
 function toast(m){$('#toast').textContent=m;$('#toast').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('#toast').hidden=true,5500)}
 async function post(p,d={}){const r=await(await fetch('/api/'+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})).json();if(r.error)toast(r.error);await load();return !r.error}
 async function load(){try{S=await(await fetch('/api/state')).json()}catch{$('#status').textContent='The app is not running. Start it again.';return}
- $('#status').textContent=S.agent.text;$('#count').textContent=`${S.sent_today} of ${S.settings.daily_limit} sent today`;$('#run').textContent=S.agent.running?'Pause':'Start agent';list()}
+ $('#status').textContent=S.agent.text;$('#ver').textContent='v'+S.version;$('#count').textContent=`${S.sent_today} of ${S.settings.daily_limit} sent today`;$('#run').textContent=S.agent.running?'Pause':'Start agent';list()}
 const fmt=p=>`+1 (${p.slice(1,4)}) ${p.slice(4,7)}-${p.slice(7)}`;
 function shown(){const f=$('#filter').value,t=$('#search').value.toLowerCase();return S.leads.filter(l=>(f=='all'||(f=='due'?l.due:l.status==f))&&(l.name+l.area+l.category+l.phone).toLowerCase().includes(t))}
 function list(){const L=$('#list'),top=L.scrollTop;L.replaceChildren(...shown().slice(0,400).map(l=>el('button',{className:'row'+(cur==l.id?' on':''),onclick(){cur=l.id;view='lead';lead();list()}},el('b',{},l.name),el('span',{className:'score',title:'Opportunity score'},String(l.score)),el('small',{},`${l.category}, ${l.area}`))));

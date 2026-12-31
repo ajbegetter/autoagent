@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("LEAD_DB", os.path.join(HERE, "leads.db"))
 PORT = int(os.environ.get("LEAD_PORT", "8765"))
+VERSION = "1.2"                                    # shown at the top of the page
 UA = "LeadAgent/1.0 (personal desktop tool; low volume)"
 GEOCODER = os.environ.get("LEAD_GEOCODER", "https://nominatim.openstreetmap.org/search")
 STAC = os.environ.get("LEAD_STAC", "https://stac.overturemaps.org")      # Overture Maps open business data
@@ -100,6 +101,9 @@ def fetch(url):
     try:
         with open_url(url, 60) as r: return r.read(60_000_000)
     except Exception as ex:
+        if cert_error(ex):
+            raise RuntimeError("the security certificate check failed for %s. Check that this computer's date and time are correct (%s)"
+                               % (urllib.parse.urlparse(url).hostname, ex))
         raise RuntimeError("%s did not answer (%s)" % (urllib.parse.urlparse(url).hostname, ex))
 
 def us_phone(raw):
@@ -369,7 +373,7 @@ def snapshot():
         l["audit"] = json.loads(l["audit"])
         l["issues"] = [ISSUES[i][0] for i in l["audit"]["issues"]]
         l["due"] = l["status"] == "messaged" and not l["followed"] and time.time() - (l["messaged_at"] or 0) > 3 * 86400
-    return {"leads": leads, "agent": state, "settings": settings(), "categories": list(CATEGORIES),
+    return {"version": VERSION, "leads": leads, "agent": state, "settings": settings(), "categories": list(CATEGORIES),
             "done": kv("done", {}), "sent_today": sent_today()}
 
 def export():
@@ -407,20 +411,47 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex: out = {"error": str(ex)}
         self.reply(json.dumps(out).encode())
 
-def need_pyarrow():
-    try: import pyarrow.dataset; return
+def need_packages():
+    try: import certifi, pyarrow.dataset; return
     except ImportError: pass
-    print("First start: installing the free data reader (pyarrow). This happens once.")
-    if subprocess.call([sys.executable, "-m", "pip", "install", "pyarrow"]):
-        sys.exit("Could not install pyarrow. Check your internet, then start again.")
+    print("First start: installing the free data reader (pyarrow) and certificate list (certifi). This happens once.")
+    if subprocess.call([sys.executable, "-m", "pip", "install", "pyarrow", "certifi"]):
+        sys.exit("Could not install pyarrow and certifi. Check your internet, then start again.")
+
+class Server(ThreadingHTTPServer):
+    # On Windows, address reuse lets two copies share a port, and the old copy keeps answering.
+    allow_reuse_address = os.name != "nt"
+
+def running_version(port):
+    """None if nothing answers on this port, "" if it is an older copy or another program."""
+    try: socket.create_connection(("127.0.0.1", port), 1).close()
+    except OSError: return None
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:%d/api/state" % port, timeout=5) as r:
+            return str(json.loads(r.read()).get("version", ""))
+    except Exception: return ""
+
+def start_server():
+    """Open the copy that is already running if it is this version, otherwise use the next free port."""
+    global PORT
+    for port in range(PORT, PORT + 10):
+        found = running_version(port)
+        if found == VERSION: return port, None
+        if found is None:
+            try: srv = Server(("127.0.0.1", port), H)
+            except OSError: continue
+            PORT = port
+            return port, srv
+        print("An older Lead Agent or another program is using port %d. Close any other Lead Agent window." % port)
+    sys.exit("No free port found. Close other Lead Agent windows, then start again.")
 
 if __name__ == "__main__":
-    need_pyarrow()
-    url = "http://127.0.0.1:%d" % PORT
-    try: srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
-    except OSError:
+    need_packages()
+    port, srv = start_server()
+    url = "http://127.0.0.1:%d" % port
+    if not srv:
         print("Lead Agent is already running. Opening", url); webbrowser.open(url); sys.exit()
-    print("Lead Agent is open at", url, "\nKeep this window open. Press Ctrl+C to stop.")
+    print("Lead Agent", VERSION, "is open at", url, "\nKeep this window open. Press Ctrl+C to stop.")
     if not ALLOW_LOCAL: webbrowser.open(url)
     try: srv.serve_forever()
     except KeyboardInterrupt: pass

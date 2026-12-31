@@ -1,12 +1,12 @@
 # Lead Agent
 
-No API keys and no paid services. You only install Python; the first start adds one free package (pyarrow).
+No API keys and no paid services. You only install Python; the first start adds two free packages (pyarrow and certifi).
 
 ## Start
 1. Install Python 3 from https://www.python.org/downloads/. On Windows, tick "Add Python to PATH".
 2. Unzip this folder.
 3. Windows: double-click `start-windows.bat`. Mac: open Terminal in this folder and run `sh start-mac-linux.command`.
-4. Your browser opens http://127.0.0.1:8765. Use Chrome or Edge, and sign in to WhatsApp Web in the same browser.
+4. Your browser opens http://127.0.0.1:8765 (or the next number if that one is in use). The version is shown next to the name. Use Chrome or Edge, and sign in to WhatsApp Web in the same browser.
 
 ## Use
 1. In Setup, enter your name, company, message, business types and areas. Press Save.
